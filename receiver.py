@@ -3,6 +3,8 @@
 Receiver: waits for an incoming file or directory over the local network
 and saves it under a 'received' folder next to this script.
 
+Supports Wi-Fi network reporting and automatic transfer resume on disconnect.
+
 Usage:
     python receiver.py [--port 5001] [--host IP] [--dest DIR] [--password] [--yes]
 """
@@ -11,19 +13,28 @@ import argparse
 import getpass
 import hashlib
 import hmac
+import json
 import os
 import shutil
 import socket
 import struct
 import time
 
+from wifi_utils import detect_lan_ip, enable_keepalive, format_wifi, get_wifi_ssid
+
 CHUNK = 1024 * 1024  # 1 MB
-MAGIC = b"LFT2"  # protocol identifier + version
+MAGIC = b"LFT3"  # protocol identifier + version (Wi-Fi + resume)
 MAX_MSG = 64 * 1024  # longest name/path accepted from a sender
-TIMEOUT = 60  # seconds of silence before a transfer is aborted
+TIMEOUT = 15  # seconds of silence before a transfer is considered dropped
+WIFI_POLL_INTERVAL = 5.0  # seconds between Wi-Fi status checks while idle
+SESSIONS_DIR = ".lft_sessions"
+STATE_SAVE_EVERY = 4 * CHUNK  # persist partial offset every 4 MB
 
 # Status codes sent back to the sender (must match sender.py).
 OK, REJECTED, AUTH_FAILED, CHECKSUM_FAILED, NO_SPACE, ERROR = range(6)
+
+# Per-file resume negotiation codes (must match sender.py).
+FILE_NEED, FILE_DONE = 10, 11
 
 ENTRY_FILE, ENTRY_DIR = b"F", b"D"
 
@@ -51,6 +62,11 @@ def recv_msg(conn):
     return recv_exact(conn, length)
 
 
+def send_msg(conn, payload: bytes):
+    """Send a length-prefixed message (4-byte big-endian length + payload)."""
+    conn.sendall(struct.pack(">I", len(payload)) + payload)
+
+
 def send_status(conn, code):
     conn.sendall(bytes([code]))
 
@@ -66,8 +82,8 @@ def human(n):
 class Progress:
     """Single-line progress display, redrawn at most every 0.2 s."""
 
-    def __init__(self, label, total):
-        self.label, self.total, self.done, self.last = label, total, 0, 0.0
+    def __init__(self, label, total, initial=0):
+        self.label, self.total, self.done, self.last = label, total, initial, 0.0
 
     def update(self, n):
         self.done += n
@@ -121,6 +137,85 @@ def unique_name(base, name):
     return candidate
 
 
+def validate_transfer_id(tid):
+    if len(tid) != 32 or any(c not in "0123456789abcdef" for c in tid):
+        raise ValueError(f"Invalid transfer ID: {tid!r}")
+
+
+def session_file_path(base, tid):
+    return os.path.join(base, SESSIONS_DIR, f"{tid}.json")
+
+
+def load_session(base, tid):
+    path = session_file_path(base, tid)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def save_session(base, tid, state):
+    sdir = os.path.join(base, SESSIONS_DIR)
+    os.makedirs(sdir, exist_ok=True)
+    path = session_file_path(base, tid)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp, path)
+
+
+def delete_session(base, tid):
+    path = session_file_path(base, tid)
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    try:
+        os.rmdir(os.path.join(base, SESSIONS_DIR))
+    except OSError:
+        pass
+
+
+def bytes_already_on_disk(base, state):
+    """Estimate bytes already saved for an interrupted transfer."""
+    saved = 0
+    root = state["root"]
+    for rel in state.get("completed_files", []):
+        parts = rel.split("/")
+        try:
+            p = safe_path(base, [root] + parts[1:])
+            if os.path.isfile(p):
+                saved += os.path.getsize(p)
+        except ValueError:
+            pass
+    for rel in state.get("partial", {}):
+        parts = rel.split("/")
+        try:
+            p = safe_path(base, [root] + parts[1:]) + ".part"
+            if os.path.isfile(p):
+                saved += os.path.getsize(p)
+        except ValueError:
+            pass
+    return saved
+
+
+def hash_file_prefix(path, length):
+    """Compute SHA-256 over the first `length` bytes of `path`."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        remaining = length
+        while remaining:
+            chunk = f.read(min(CHUNK, remaining))
+            if not chunk:
+                raise OSError("Partial file shorter than expected")
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest
+
+
 def authenticate(conn, password):
     """Check the protocol header and, if a password is set, a challenge-response."""
     if recv_exact(conn, len(MAGIC)) != MAGIC:
@@ -137,67 +232,193 @@ def authenticate(conn, password):
     send_status(conn, OK)
 
 
-def receive_file(conn, dest, size, label):
-    """Receive `size` bytes plus a SHA-256 digest into dest (via a .part file)."""
+def exchange_wifi_info(conn):
+    """Exchange Wi-Fi SSID names with the sender and display them."""
+    sender_ssid = recv_msg(conn).decode("utf-8", errors="replace").strip() or None
+    local_ssid = get_wifi_ssid()
+    send_msg(conn, (local_ssid or "").encode("utf-8"))
+
+    print(f"Wi-Fi (this device): {format_wifi(local_ssid)}")
+    print(f"Wi-Fi (sender):      {format_wifi(sender_ssid)}")
+    if local_ssid and sender_ssid and local_ssid != sender_ssid:
+        print("  Note: devices report different Wi-Fi networks.")
+
+
+def receive_file(conn, dest, size, label, rel, base, tid, state):
+    """
+    Receive `size` bytes plus a SHA-256 digest into dest (via a .part file).
+    If a valid .part file exists from an interrupted transfer, resume from it.
+    On network disconnect, keep .part and persist progress in session state.
+    """
     part = dest + ".part"
+    offset = 0
     digest = hashlib.sha256()
-    progress = Progress(label, size)
+
+    if os.path.isfile(part):
+        part_size = os.path.getsize(part)
+        if 0 < part_size <= size:
+            try:
+                digest = hash_file_prefix(part, part_size)
+                offset = part_size
+            except OSError:
+                offset = 0
+                digest = hashlib.sha256()
+        elif part_size > size:
+            os.remove(part)
+
+    # Tell the sender our current offset and prefix hash for verification.
+    prefix_hash = digest.digest() if offset else b"\x00" * 32
+    conn.sendall(bytes([FILE_NEED]) + struct.pack(">Q", offset) + prefix_hash)
+
+    # Sender confirms whether the prefix matches (b"\x01" = resume, b"\x00" = restart).
+    resume_flag = recv_exact(conn, 1)
+    if resume_flag == b"\x01" and offset > 0:
+        open_mode = "r+b"
+        print(f"  Resuming {label} from {human(offset)}/{human(size)}")
+    else:
+        offset = 0
+        digest = hashlib.sha256()
+        open_mode = "wb"
+
+    progress = Progress(label, size, initial=offset)
     progress.update(0)
+
+    received = offset
+    since_save = 0
     try:
-        with open(part, "wb") as f:
-            remaining = size
+        with open(part, open_mode) as f:
+            if open_mode == "r+b":
+                f.seek(offset)
+                f.truncate(offset)
+            remaining = size - offset
             while remaining:
                 chunk = conn.recv(min(CHUNK, remaining))
                 if not chunk:
+                    f.flush()
                     raise ConnectionError("Connection lost during file transfer")
                 f.write(chunk)
                 digest.update(chunk)
+                received += len(chunk)
                 remaining -= len(chunk)
+                since_save += len(chunk)
                 progress.update(len(chunk))
+                if since_save >= STATE_SAVE_EVERY:
+                    f.flush()
+                    state.setdefault("partial", {})[rel] = {
+                        "size": size,
+                        "offset": received,
+                    }
+                    save_session(base, tid, state)
+                    since_save = 0
+
         progress.finish()
-        verified = hmac.compare_digest(digest.digest(), recv_exact(conn, 32))
-        if verified:
-            os.replace(part, dest)
-    finally:
-        # Never leave partial or corrupt data behind.
+        expected_digest = recv_exact(conn, 32)
+    except (ConnectionError, socket.timeout, TimeoutError, OSError):
+        # Preserve .part and record exact bytes written on disk for resume.
+        disk_offset = os.path.getsize(part) if os.path.isfile(part) else received
+        state.setdefault("partial", {})[rel] = {
+            "size": size,
+            "offset": disk_offset,
+        }
+        save_session(base, tid, state)
+        print(
+            f"\n  [Saved progress] {label}: {human(disk_offset)}/{human(size)} "
+            f"(waiting for sender to reconnect)"
+        )
+        raise
+
+    verified = hmac.compare_digest(digest.digest(), expected_digest)
+    if not verified:
         if os.path.exists(part):
             os.remove(part)
-    if not verified:
+        state.get("partial", {}).pop(rel, None)
+        save_session(base, tid, state)
         send_status(conn, CHECKSUM_FAILED)
         raise ValueError(f"Checksum mismatch for {os.path.basename(dest)!r}; file discarded")
+
+    os.replace(part, dest)
+    state.get("partial", {}).pop(rel, None)
+    completed = state.setdefault("completed_files", [])
+    if rel not in completed:
+        completed.append(rel)
+    save_session(base, tid, state)
     send_status(conn, OK)
 
 
 def handle_transfer(conn, addr, base, password, auto_accept):
     authenticate(conn, password)
+    exchange_wifi_info(conn)
 
-    # Header: name of the transfer, total bytes, number of entries.
+    # Transfer header: deterministic transfer ID, transfer name, total bytes, entry count.
+    tid = recv_msg(conn).decode("utf-8")
+    validate_transfer_id(tid)
     name = recv_msg(conn).decode("utf-8")
     total, count = struct.unpack(">QI", recv_exact(conn, 12))
     check_component(name)
 
-    print(f"Incoming {name!r}: {count} item(s), {human(total)} from {addr[0]}")
-    if shutil.disk_usage(base).free < total:
-        send_status(conn, NO_SPACE)
-        print("Rejected: not enough free disk space.")
-        return
-    if not auto_accept and input("Accept? [y/N] ").strip().lower() not in ("y", "yes"):
-        send_status(conn, REJECTED)
-        print("Rejected.")
-        return
+    state = load_session(base, tid)
+    resuming = (
+        state is not None
+        and state.get("accepted") is True
+        and state.get("name") == name
+        and state.get("total") == total
+        and state.get("count") == count
+    )
 
-    root = unique_name(base, name)
-    if root != name:
-        print(f"{name!r} already exists; saving as {root!r}")
-    send_status(conn, OK)
+    if resuming:
+        root = state["root"]
+        saved_bytes = bytes_already_on_disk(base, state)
+        needed = max(0, total - saved_bytes)
+        print(
+            f"Resuming {name!r} -> {root!r} from {addr[0]} "
+            f"({human(saved_bytes)}/{human(total)} already saved)"
+        )
+        if shutil.disk_usage(base).free < needed:
+            send_status(conn, NO_SPACE)
+            print("Rejected: not enough free disk space to resume.")
+            return
+        send_status(conn, OK)
+    else:
+        print(f"Incoming {name!r}: {count} item(s), {human(total)} from {addr[0]}")
+        if shutil.disk_usage(base).free < total:
+            send_status(conn, NO_SPACE)
+            print("Rejected: not enough free disk space.")
+            return
+        if not auto_accept and input("Accept? [y/N] ").strip().lower() not in ("y", "yes"):
+            send_status(conn, REJECTED)
+            print("Rejected.")
+            return
+
+        root = unique_name(base, name)
+        if root != name:
+            print(f"{name!r} already exists; saving as {root!r}")
+        state = {
+            "transfer_id": tid,
+            "name": name,
+            "root": root,
+            "total": total,
+            "count": count,
+            "accepted": True,
+            "completed_files": [],
+            "partial": {},
+        }
+        save_session(base, tid, state)
+        send_status(conn, OK)
 
     remaining = total
     files_done = 0
+    seen_entries = set()
+
     for _ in range(count):
         kind = recv_exact(conn, 1)
-        parts = recv_msg(conn).decode("utf-8").split("/")
+        rel = recv_msg(conn).decode("utf-8")
+        if rel in seen_entries:
+            raise ValueError(f"Duplicate entry in transfer: {rel!r}")
+        seen_entries.add(rel)
+
+        parts = rel.split("/")
         if parts[0] != name:
-            raise ValueError(f"Entry outside the announced transfer: {'/'.join(parts)!r}")
+            raise ValueError(f"Entry outside the announced transfer: {rel!r}")
         dest = safe_path(base, [root] + parts[1:])
 
         if kind == ENTRY_DIR:
@@ -208,25 +429,28 @@ def handle_transfer(conn, addr, base, password, auto_accept):
             if size > remaining:
                 raise ValueError("Sender exceeded the announced total size")
             remaining -= size
-            if os.path.lexists(dest):
-                raise ValueError(f"Duplicate entry: {'/'.join(parts)!r}")
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
             files_done += 1
-            receive_file(conn, dest, size, f"[{files_done}] {'/'.join(parts[1:]) or root}")
+            label = f"[{files_done}] {'/'.join(parts[1:]) or root}"
+
+            if (
+                rel in state.get("completed_files", [])
+                and os.path.isfile(dest)
+                and os.path.getsize(dest) == size
+            ):
+                conn.sendall(bytes([FILE_DONE]))
+                print(f"  {label}: already verified, skipping")
+                send_status(conn, OK)
+                continue
+
+            if os.path.lexists(dest):
+                raise ValueError(f"Duplicate entry: {rel!r}")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            receive_file(conn, dest, size, label, rel, base, tid, state)
         else:
             raise ValueError(f"Unknown entry type {kind!r}")
 
+    delete_session(base, tid)
     print(f"Done. Saved {root!r} to {base} (all files verified)")
-
-
-def detect_lan_ip():
-    """Best guess at this machine's LAN IPv4 address (no packets are sent)."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
-    except OSError:
-        return None
 
 
 def main():
@@ -234,7 +458,7 @@ def main():
     parser.add_argument("--port", type=int, default=5001, help="Port to listen on (default 5001)")
     parser.add_argument(
         "--host",
-        help="Address to bind (default: this machine's LAN IP; use 0.0.0.0 for all interfaces)",
+        help="Address to bind (default: 0.0.0.0 so listening survives Wi-Fi reconnects)",
     )
     parser.add_argument(
         "--dest", help="Folder to save into (default: 'received' next to this script)"
@@ -259,15 +483,20 @@ def main():
             parser.error("the password cannot be empty")
 
     lan_ip = detect_lan_ip()
-    host = args.host or lan_ip or "0.0.0.0"
+    host = args.host or "0.0.0.0"
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     try:
         srv = socket.create_server((host, args.port), family=family)
     except OSError as e:
         parser.exit(1, f"Could not listen on {host}:{args.port}: {e}\n")
 
+    srv.settimeout(1.0)
+    last_ssid = get_wifi_ssid()
+    last_wifi_check = time.monotonic()
+
     shown = (lan_ip or "<this machine's IP>") if host in ("0.0.0.0", "::") else host
     print(f"Receiver ready. Listening on {shown}:{args.port}")
+    print(f"Wi-Fi network: {format_wifi(last_ssid)}")
     print(f"Files will be saved under: {base}")
     if password:
         print("Password required.")
@@ -276,12 +505,40 @@ def main():
     with srv:
         try:
             while True:
-                conn, addr = srv.accept()
+                try:
+                    conn, addr = srv.accept()
+                except socket.timeout:
+                    now = time.monotonic()
+                    if now - last_wifi_check >= WIFI_POLL_INTERVAL:
+                        last_wifi_check = now
+                        cur_ssid = get_wifi_ssid()
+                        if cur_ssid != last_ssid:
+                            if cur_ssid is None:
+                                print(
+                                    f"\n[Wi-Fi] Disconnected from '{last_ssid}'. "
+                                    "Waiting for Wi-Fi to reconnect..."
+                                )
+                            else:
+                                new_ip = detect_lan_ip() or shown
+                                print(
+                                    f"\n[Wi-Fi] Connected to '{cur_ssid}' "
+                                    f"(IP: {new_ip}:{args.port})"
+                                )
+                            last_ssid = cur_ssid
+                    continue
+
                 print(f"\nConnection from {addr[0]}:{addr[1]}")
+                enable_keepalive(conn)
                 conn.settimeout(TIMEOUT)
                 with conn:
                     try:
                         handle_transfer(conn, addr, base, password, args.yes)
+                    except (ConnectionError, socket.timeout, TimeoutError, OSError) as e:
+                        cur_ssid = get_wifi_ssid()
+                        print(f"\n[Disconnect] {e}")
+                        print(f"[Wi-Fi] Current network: {format_wifi(cur_ssid)}")
+                        print("Partial progress kept on disk. Waiting for sender to resume...")
+                        last_ssid = cur_ssid
                     except Exception as e:
                         print(f"\nTransfer failed: {e}")
                         try:

@@ -49,12 +49,14 @@ def tree(root):
 
 
 def start_receiver(port, dest, *extra, stdin_text=None):
+    out = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
     proc = subprocess.Popen(
         [PY, "-u", os.path.join(ROOT, "receiver.py"), "--host", "127.0.0.1",
          "--port", str(port), "--dest", dest, *extra],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace",
     )
+    proc._out_file = out
     if stdin_text:
         proc.stdin.write(stdin_text)
         proc.stdin.flush()
@@ -65,7 +67,24 @@ def start_receiver(port, dest, *extra, stdin_text=None):
         except OSError:
             time.sleep(0.1)
     proc.kill()
-    raise RuntimeError("receiver did not start:\n" + proc.communicate()[0])
+    proc.communicate()
+    out.seek(0)
+    output = out.read()
+    out.close()
+    raise RuntimeError("receiver did not start:\n" + output)
+
+
+def stop_receiver(proc):
+    proc.terminate()
+    try:
+        proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+    finally:
+        out = getattr(proc, "_out_file", None)
+        if out is not None:
+            out.close()
 
 
 def run_sender(port, path):
@@ -77,25 +96,42 @@ def run_sender(port, path):
 
 def raw_client(port, name, entries, total, digest_override=None):
     """
-    Speak the protocol by hand. entries = [(kind, rel_path, data_or_None)].
+    Speak the LFT3 protocol by hand. entries = [(kind, rel_path, data_or_None)].
     Returns the status bytes received (handshake, accept, then one per entry).
     """
     seen = []
+    tid = hashlib.sha256(
+        f"{name}:{total}:{len(entries)}:{time.monotonic_ns()}".encode("utf-8")
+    ).hexdigest()[:32]
     with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
         try:
             s.sendall(receiver.MAGIC)
-            assert s.recv(1) == b"\0"
-            seen.append(s.recv(1)[0])
-            sender.send_msg(s, name.encode())
+            assert sender.recv_exact(s, 1) == b"\0"
+            seen.append(sender.recv_exact(s, 1)[0])
+            # Wi-Fi SSID exchange
+            sender.send_msg(s, b"")
+            sender.recv_msg(s)
+            # Transfer header
+            sender.send_msg(s, tid.encode("utf-8"))
+            sender.send_msg(s, name.encode("utf-8"))
             s.sendall(struct.pack(">QI", total, len(entries)))
-            seen.append(s.recv(1)[0])
+            seen.append(sender.recv_exact(s, 1)[0])
+            if seen[-1] != receiver.OK:
+                return seen
             for kind, rel, data in entries:
                 s.sendall(kind)
-                sender.send_msg(s, rel.encode())
+                sender.send_msg(s, rel.encode("utf-8"))
                 if kind == receiver.ENTRY_FILE:
-                    s.sendall(struct.pack(">Q", len(data)) + data)
+                    s.sendall(struct.pack(">Q", len(data)))
+                    file_status = sender.recv_exact(s, 1)[0]
+                    if file_status != receiver.FILE_NEED:
+                        seen.append(file_status)
+                        break
+                    sender.recv_exact(s, 40)  # 8-byte offset + 32-byte prefix hash
+                    s.sendall(b"\x00")  # start from offset 0
+                    s.sendall(data)
                     s.sendall(digest_override or hashlib.sha256(data).digest())
-                seen.append(s.recv(1)[0])
+                seen.append(sender.recv_exact(s, 1)[0])
         except (OSError, IndexError):
             pass  # the receiver may reset the connection after rejecting
     return seen
@@ -124,8 +160,7 @@ class TransferTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.proc.terminate()
-        cls.proc.communicate()
+        stop_receiver(cls.proc)
         shutil.rmtree(cls.work, ignore_errors=True)
 
     def assertRejected(self, seen):
@@ -193,8 +228,7 @@ class PromptTests(unittest.TestCase):
             port = free_port()
             proc = start_receiver(port, os.path.join(work, "recv"), stdin_text="n\n")
             r = run_sender(port, src)
-            proc.terminate()
-            proc.communicate()
+            stop_receiver(proc)
             self.assertEqual(r.returncode, 1)
             self.assertIn("declined", r.stdout)
             self.assertEqual(os.listdir(os.path.join(work, "recv")), [])

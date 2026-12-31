@@ -207,15 +207,19 @@ def send_file_data(conn, abs_path, rel_path, size, offset, receiver_prefix_hash,
     conn.sendall(digest.digest())
 
 
-def authenticate(conn, password_cache):
+def authenticate(conn, password_cache=None):
     """Send the protocol header and answer the password challenge if required."""
     conn.sendall(MAGIC)
     if recv_exact(conn, 1) == b"\1":
         nonce = recv_exact(conn, 32)
-        if password_cache[0] is None:
-            password_cache[0] = getpass.getpass("The receiver requires a password: ")
+        if password_cache is None:
+            password = getpass.getpass("The receiver requires a password: ")
+        else:
+            if password_cache[0] is None:
+                password_cache[0] = getpass.getpass("The receiver requires a password: ")
+            password = password_cache[0]
         conn.sendall(
-            hmac.new(password_cache[0].encode("utf-8"), nonce, hashlib.sha256).digest()
+            hmac.new(password.encode("utf-8"), nonce, hashlib.sha256).digest()
         )
     expect_ok(conn)
 

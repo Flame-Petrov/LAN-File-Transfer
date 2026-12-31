@@ -17,8 +17,10 @@ import json
 import os
 import shutil
 import socket
+import stat
 import struct
 import time
+import zipfile
 
 from wifi_utils import detect_lan_ip, enable_keepalive, format_wifi, get_wifi_ssid
 
@@ -123,6 +125,90 @@ def safe_path(base, parts):
     if os.path.commonpath([os.path.realpath(dest), real_base]) != real_base:
         raise ValueError(f"Path escapes the destination folder: {'/'.join(parts)!r}")
     return dest
+
+
+def _win_long_path(path):
+    """Prefix long Windows paths with \\\\?\\ so MAX_PATH (260 chars) does not fail."""
+    if os.name != "nt":
+        return path
+    abs_path = os.path.abspath(path)
+    if len(abs_path) < 240 or abs_path.startswith("\\\\?\\"):
+        return abs_path
+    if abs_path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_path[2:]
+    return "\\\\?\\" + abs_path
+
+
+def extract_zip_safely(zip_path, base):
+    """
+    Safely extract a received .zip archive into a new folder next to it in `base`.
+    Handles UTF-8 filenames and long Windows paths that Windows Explorer rejects,
+    while blocking Zip Slip traversal, symlinks, and oversized archives.
+    Returns the extraction directory path on success, or None if skipped/failed.
+    """
+    if not zipfile.is_zipfile(zip_path):
+        return None
+
+    stem = os.path.splitext(os.path.basename(zip_path))[0] or "extracted"
+    out_name = unique_name(base, stem)
+    extract_dir = safe_path(base, [out_name])
+    created_dir = False
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            infos = zf.infolist()
+            plan = []
+            total_uncompressed = 0
+
+            for info in infos:
+                raw = info.filename.replace("\\", "/")
+                is_dir = info.is_dir() or raw.endswith("/")
+                trimmed = raw[:-1] if raw.endswith("/") else raw
+                if not trimmed:
+                    continue
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    continue
+                parts = trimmed.split("/")
+                target = safe_path(extract_dir, parts)
+                if not is_dir:
+                    total_uncompressed += info.file_size
+                plan.append((info, is_dir, target))
+
+            if shutil.disk_usage(base).free < total_uncompressed:
+                raise ValueError("not enough free disk space to extract")
+
+            os.makedirs(_win_long_path(extract_dir), exist_ok=True)
+            created_dir = True
+
+            extracted_files = 0
+            for info, is_dir, target in plan:
+                long_target = _win_long_path(target)
+                if is_dir:
+                    os.makedirs(long_target, exist_ok=True)
+                    continue
+                os.makedirs(_win_long_path(os.path.dirname(target)), exist_ok=True)
+                written = 0
+                with zf.open(info, "r") as src, open(long_target, "wb") as dst:
+                    while True:
+                        chunk = src.read(CHUNK)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > info.file_size:
+                            raise ValueError(f"ZIP entry exceeded declared size: {info.filename!r}")
+                        dst.write(chunk)
+                extracted_files += 1
+
+        print(
+            f"  Auto-extracted {os.path.basename(zip_path)!r} -> {out_name!r} "
+            f"({extracted_files} file(s))"
+        )
+        return extract_dir
+    except (ValueError, OSError, zipfile.BadZipFile, RuntimeError) as e:
+        if created_dir:
+            shutil.rmtree(_win_long_path(extract_dir), ignore_errors=True)
+        print(f"  Skipped auto-extract for {os.path.basename(zip_path)!r}: {e}")
+        return None
 
 
 def unique_name(base, name):
@@ -250,7 +336,8 @@ def receive_file(conn, dest, size, label, rel, base, tid, state):
     If a valid .part file exists from an interrupted transfer, resume from it.
     On network disconnect, keep .part and persist progress in session state.
     """
-    part = dest + ".part"
+    part = _win_long_path(dest + ".part")
+    long_dest = _win_long_path(dest)
     offset = 0
     digest = hashlib.sha256()
 
@@ -336,7 +423,7 @@ def receive_file(conn, dest, size, label, rel, base, tid, state):
         send_status(conn, CHECKSUM_FAILED)
         raise ValueError(f"Checksum mismatch for {os.path.basename(dest)!r}; file discarded")
 
-    os.replace(part, dest)
+    os.replace(part, long_dest)
     state.get("partial", {}).pop(rel, None)
     completed = state.setdefault("completed_files", [])
     if rel not in completed:
@@ -345,7 +432,7 @@ def receive_file(conn, dest, size, label, rel, base, tid, state):
     send_status(conn, OK)
 
 
-def handle_transfer(conn, addr, base, password, auto_accept):
+def handle_transfer(conn, addr, base, password, auto_accept, auto_extract=True):
     authenticate(conn, password)
     exchange_wifi_info(conn)
 
@@ -422,7 +509,7 @@ def handle_transfer(conn, addr, base, password, auto_accept):
         dest = safe_path(base, [root] + parts[1:])
 
         if kind == ENTRY_DIR:
-            os.makedirs(dest, exist_ok=True)
+            os.makedirs(_win_long_path(dest), exist_ok=True)
             send_status(conn, OK)
         elif kind == ENTRY_FILE:
             (size,) = struct.unpack(">Q", recv_exact(conn, 8))
@@ -431,26 +518,32 @@ def handle_transfer(conn, addr, base, password, auto_accept):
             remaining -= size
             files_done += 1
             label = f"[{files_done}] {'/'.join(parts[1:]) or root}"
+            long_dest = _win_long_path(dest)
 
             if (
                 rel in state.get("completed_files", [])
-                and os.path.isfile(dest)
-                and os.path.getsize(dest) == size
+                and os.path.isfile(long_dest)
+                and os.path.getsize(long_dest) == size
             ):
                 conn.sendall(bytes([FILE_DONE]))
                 print(f"  {label}: already verified, skipping")
                 send_status(conn, OK)
                 continue
 
-            if os.path.lexists(dest):
+            if os.path.lexists(long_dest):
                 raise ValueError(f"Duplicate entry: {rel!r}")
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            os.makedirs(_win_long_path(os.path.dirname(dest)), exist_ok=True)
             receive_file(conn, dest, size, label, rel, base, tid, state)
         else:
             raise ValueError(f"Unknown entry type {kind!r}")
 
     delete_session(base, tid)
     print(f"Done. Saved {root!r} to {base} (all files verified)")
+
+    if auto_extract and count == 1 and root.lower().endswith(".zip"):
+        zip_path = os.path.join(base, root)
+        if os.path.isfile(zip_path):
+            extract_zip_safely(zip_path, base)
 
 
 def main():
@@ -468,6 +561,9 @@ def main():
     )
     parser.add_argument(
         "--yes", action="store_true", help="Accept transfers without asking (use with --password)"
+    )
+    parser.add_argument(
+        "--no-extract", action="store_true", help="Do not automatically extract received .zip files"
     )
     args = parser.parse_args()
 
@@ -532,7 +628,9 @@ def main():
                 conn.settimeout(TIMEOUT)
                 with conn:
                     try:
-                        handle_transfer(conn, addr, base, password, args.yes)
+                        handle_transfer(
+                            conn, addr, base, password, args.yes, auto_extract=not args.no_extract
+                        )
                     except (ConnectionError, socket.timeout, TimeoutError, OSError) as e:
                         cur_ssid = get_wifi_ssid()
                         print(f"\n[Disconnect] {e}")

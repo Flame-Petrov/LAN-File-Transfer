@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -217,6 +218,51 @@ class TransferTests(unittest.TestCase):
             time.sleep(0.3)
         self.assertEqual(run_sender(self.port, self.single).returncode, 0)
 
+    def test_zip_auto_extracted_with_utf8_names(self):
+        zip_src = os.path.join(self.work, "archive.zip")
+        nested = "Измервания в информационните технологии/Лаб 4/Доклад с дълго име.txt"
+        with zipfile.ZipFile(zip_src, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(nested, "съдържание".encode("utf-8"))
+        r = run_sender(self.port, zip_src)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "archive.zip")))
+        extracted = os.path.join(self.dest, "archive", *nested.split("/"))
+        self.assertTrue(os.path.isfile(extracted))
+        with open(extracted, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "съдържание")
+
+    def test_zip_slip_not_extracted(self):
+        for label, bad_entry in [("slash", "../../escaped.txt"), ("backslash", "..\\..\\escaped.txt")]:
+            with self.subTest(label=label):
+                zip_src = os.path.join(self.work, f"evil_slip_{label}.zip")
+                with zipfile.ZipFile(zip_src, "w") as zf:
+                    zf.writestr(zipfile.ZipInfo(bad_entry), b"pwned")
+                r = run_sender(self.port, zip_src)
+                self.assertEqual(r.returncode, 0, r.stdout)
+                self.assertFalse(os.path.exists(os.path.join(self.dest, f"evil_slip_{label}")))
+        self.assertFalse(any("escaped.txt" in fs for _, _, fs in os.walk(self.work)))
+
+    def test_zip_with_backslash_separators_extracted(self):
+        zip_src = os.path.join(self.work, "win_sep.zip")
+        with zipfile.ZipFile(zip_src, "w") as zf:
+            zf.writestr(zipfile.ZipInfo("dir\\sub\\note.txt"), b"ok-backslash")
+        r = run_sender(self.port, zip_src)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        extracted = os.path.join(self.dest, "win_sep", "dir", "sub", "note.txt")
+        self.assertTrue(os.path.isfile(extracted))
+        with open(extracted, "rb") as f:
+            self.assertEqual(f.read(), b"ok-backslash")
+
+    def test_docx_not_auto_extracted(self):
+        docx_src = os.path.join(self.work, "doc.docx")
+        with zipfile.ZipFile(docx_src, "w") as zf:
+            zf.writestr("[Content_Types].xml", b"<Types/>")
+        r = run_sender(self.port, docx_src)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        dst = os.path.join(self.dest, "doc.docx")
+        self.assertTrue(zipfile.is_zipfile(dst))
+        self.assertFalse(os.path.exists(os.path.join(self.dest, "doc")))
+
 
 class PromptTests(unittest.TestCase):
     def test_declined_transfer(self):
@@ -232,6 +278,22 @@ class PromptTests(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("declined", r.stdout)
             self.assertEqual(os.listdir(os.path.join(work, "recv")), [])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_no_extract_flag_skips_zip_extraction(self):
+        work = tempfile.mkdtemp()
+        try:
+            zip_src = os.path.join(work, "bundle.zip")
+            with zipfile.ZipFile(zip_src, "w") as zf:
+                zf.writestr("hello.txt", b"world")
+            recv_dir = os.path.join(work, "recv")
+            port = free_port()
+            proc = start_receiver(port, recv_dir, "--yes", "--no-extract")
+            r = run_sender(port, zip_src)
+            stop_receiver(proc)
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertEqual(os.listdir(recv_dir), ["bundle.zip"])
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
